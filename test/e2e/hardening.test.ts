@@ -52,12 +52,16 @@ async function session(options: Partial<SessionOptions> & Pick<SessionOptions, '
   return created;
 }
 
-async function until<T>(check: () => T | Promise<T>, what: string, timeout = 10_000): Promise<NonNullable<T>> {
+async function until<T>(
+  check: () => T | Promise<T>,
+  what: string | (() => string),
+  timeout = 10_000,
+): Promise<NonNullable<T>> {
   const deadline = Date.now() + timeout;
   for (;;) {
     const value = await check();
     if (value) return value as NonNullable<T>;
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${typeof what === 'string' ? what : what()}`);
     await pause(100);
   }
 }
@@ -151,10 +155,15 @@ test('scrolling either side keeps two identical pages pixel-identical', { timeou
       // Both sides also agree halfway through a scroll, so the next one waits for this one's end.
       expected += deltaY;
       const target = expected;
-      await until(async () => {
-        const [before, after] = JSON.parse(await offsets());
-        return before[1] === after[1] && Math.abs(before[1] - target) < 1;
-      }, `both sides at ${target} after scrolling ${side}`);
+      let seen = '';
+      await until(
+        async () => {
+          seen = await offsets();
+          const [before, after] = JSON.parse(seen);
+          return before[1] === after[1] && Math.abs(before[1] - target) < 1;
+        },
+        () => `both sides at ${target} after scrolling ${side}, offsets ${seen}`,
+      );
     }
     await pause(500);
     const capture = await compared.currentCapture();
