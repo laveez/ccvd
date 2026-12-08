@@ -40,6 +40,10 @@ const PREPARE_STEP_MS = 10_000;
 // twice as long for its first frame as the one before, so a page that is only slow gets its time.
 const FIRST_FRAME_MS = 1000;
 const MAX_SCREENCAST_STARTS = 6;
+// A timer that comes due while the event loop is blocked runs before the frames that arrived
+// meanwhile are read, so a late one waits this much longer before it calls a stream silent.
+const LATE_MS = 50;
+const LATE_GRACE_MS = 100;
 
 export class Side extends EventEmitter<SideEvents> {
   readonly name: SideName;
@@ -54,6 +58,10 @@ export class Side extends EventEmitter<SideEvents> {
   private screencasting = false;
   private firstFrame: NodeJS.Timeout | undefined;
   private screencastStarts = 0;
+  // Goes up with every start and stop, so a timer or restart from an earlier one can tell.
+  private streamEpoch = 0;
+  private startAnswered = false;
+  private frameSeen = false;
   private ownNavigation = false;
 
   private constructor(name: SideName, base: URL, page: Page, context: BrowserContext, cdp: CDPSession, size: ViewSize) {
@@ -106,6 +114,7 @@ export class Side extends EventEmitter<SideEvents> {
   async stopScreencast(): Promise<void> {
     if (!this.screencasting) return;
     this.screencasting = false;
+    this.streamEpoch++;
     clearTimeout(this.firstFrame);
     await this.cdp.send('Page.stopScreencast').catch(() => {});
   }
@@ -234,15 +243,18 @@ export class Side extends EventEmitter<SideEvents> {
 
   async close(): Promise<void> {
     this.screencasting = false;
+    this.streamEpoch++;
     clearTimeout(this.firstFrame);
     await this.context.close().catch(() => {});
   }
 
   private async requestScreencast(): Promise<void> {
+    const epoch = ++this.streamEpoch;
+    this.startAnswered = false;
+    this.frameSeen = false;
     clearTimeout(this.firstFrame);
     if (++this.screencastStarts < MAX_SCREENCAST_STARTS) {
-      const wait = FIRST_FRAME_MS * 2 ** (this.screencastStarts - 1);
-      this.firstFrame = setTimeout(() => void this.restartScreencast(), wait).unref();
+      this.expectFirstFrame(FIRST_FRAME_MS * 2 ** (this.screencastStarts - 1));
     }
     // By default Chromium drops frames made while three are unacknowledged, so the last position of
     // a scroll could stay unsent. One frame in flight with the newest one kept also stops it from
@@ -253,12 +265,24 @@ export class Side extends EventEmitter<SideEvents> {
       maxFramesInFlight: 1,
       sendLastFrame: true,
     });
+    // Frames of a stream stopped just before can still arrive until here.
+    if (epoch === this.streamEpoch) this.startAnswered = true;
   }
 
-  private async restartScreencast(): Promise<void> {
-    if (!this.screencasting) return;
+  private expectFirstFrame(wait: number): void {
+    const epoch = this.streamEpoch;
+    const due = Date.now() + wait;
+    clearTimeout(this.firstFrame);
+    this.firstFrame = setTimeout(() => {
+      const grace = Date.now() - due > LATE_MS ? LATE_GRACE_MS : 0;
+      this.firstFrame = setTimeout(() => void this.restartScreencast(epoch), grace).unref();
+    }, wait).unref();
+  }
+
+  private async restartScreencast(epoch: number): Promise<void> {
+    if (epoch !== this.streamEpoch) return;
     await this.cdp.send('Page.stopScreencast').catch(() => {});
-    if (this.screencasting) await this.requestScreencast().catch(() => {});
+    if (epoch === this.streamEpoch) await this.requestScreencast().catch(() => {});
   }
 
   private listen(): void {
@@ -298,9 +322,18 @@ export class Side extends EventEmitter<SideEvents> {
     page.on('load', () => {
       void this.refreshTitle();
       this.update({ loading: false });
+      // A start made while the page loaded may have stuck, and one made from here on does not, so
+      // the waiting starts over.
+      if (this.screencasting && !this.frameSeen) {
+        this.screencastStarts = 1;
+        this.expectFirstFrame(FIRST_FRAME_MS);
+      }
     });
     cdp.on('Page.screencastFrame', ({ data, sessionId }) => {
-      clearTimeout(this.firstFrame);
+      if (this.startAnswered && !this.frameSeen) {
+        this.frameSeen = true;
+        clearTimeout(this.firstFrame);
+      }
       void cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
       this.emit('frame', { jpeg: Buffer.from(data, 'base64') });
     });
