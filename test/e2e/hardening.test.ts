@@ -74,6 +74,15 @@ const loaded = (compared: Session) =>
     'both sides loaded',
   );
 
+// The session is idle once a pause passes without another capture.
+async function idle(compared: Session): Promise<void> {
+  for (;;) {
+    const latest = await compared.currentCapture();
+    await pause(300);
+    if ((await compared.currentCapture()) === latest) return;
+  }
+}
+
 test('a page or its iframes cannot run code in the other side through scroll reports', {
   timeout: 30_000,
 }, async () => {
@@ -259,13 +268,13 @@ test('a page that asks before leaving can still be navigated away from', { timeo
   );
 });
 
+const DOT_PAGE =
+  '<body style="margin:0;background:#fff"><div id="dot" style="width:1px;height:1px;background:#fff"></div></body>';
+const DIM_DOT = 'document.getElementById("dot").style.background = "#fefefe"';
+
 test('a one-pixel change too small to show in the stream still reaches the diff', { timeout: 30_000 }, async () => {
-  const pages = await site({
-    'index.html':
-      '<body style="margin:0;background:#fff"><div id="dot" style="width:1px;height:1px;background:#fff"></div>' +
-      '<script>if (location.search === "?change") setTimeout(() => { document.getElementById("dot").style.background = "#fefefe"; }, 1500);</script></body>',
-  });
-  const compared = await session({ before: new URL('?same', pages.url), after: new URL('?change', pages.url) });
+  const pages = await site({ 'index.html': DOT_PAGE });
+  const compared = await session({ before: pages.url, after: pages.url });
   const diffs: FrameHeader[] = [];
   compared.on('frame', header => {
     if (header.channel === 'diff') diffs.push(header);
@@ -273,7 +282,42 @@ test('a one-pixel change too small to show in the stream still reaches the diff'
   compared.attach();
   try {
     await until(() => diffs.some(diff => diff.changed === 0), 'a diff with no changes');
+    await idle(compared);
+    await compared.after.page.evaluate(DIM_DOT);
     await until(() => diffs.some(diff => diff.changed === 1), 'the one changed pixel');
+  } finally {
+    compared.detach();
+  }
+});
+
+test('a one-pixel change right after a capture still reaches the diff', { timeout: 30_000 }, async () => {
+  const pages = await site({ 'index.html': DOT_PAGE });
+  const compared = await session({ before: pages.url, after: pages.url });
+  const diffs: FrameHeader[] = [];
+  compared.on('frame', header => {
+    if (header.channel === 'diff') diffs.push(header);
+  });
+  compared.attach();
+  try {
+    await until(() => diffs.some(diff => diff.changed === 0), 'a diff with no changes');
+    await idle(compared);
+    const captured = new Promise<void>(resolve => {
+      compared.on('message', message => {
+        if (message.type === 'settled') resolve();
+      });
+    });
+    const echo = new Promise<void>(resolve => compared.after.once('frame', () => resolve()));
+    // A second viewer sets off one more capture of the unchanged pages.
+    compared.attach();
+    try {
+      await captured;
+      // The change has to come as a frame of its own, right after the capture's echo.
+      await Promise.race([echo, pause(1000)]);
+      await compared.after.page.evaluate(DIM_DOT);
+      await until(() => diffs.some(diff => diff.changed === 1), 'the one changed pixel');
+    } finally {
+      compared.detach();
+    }
   } finally {
     compared.detach();
   }

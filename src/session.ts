@@ -61,7 +61,8 @@ const MAX_CORRECTIONS = 5;
 // after the grace period a side that cannot scroll as far (a shorter page) no longer holds them up.
 const SCROLL_QUIET_MS = 300;
 const UNSYNCED_GRACE_MS = 1500;
-// A capture makes Chromium send one more, identical frame about 10 ms after it ends.
+// Taking a side's picture makes Chromium send one more, identical frame of it: the echo, which comes
+// while the capture still runs or about 10 ms after it ends.
 const ECHO_MS = 150;
 const CAPTURE_TIMEOUT_MS = 15_000;
 const CTRL = 2;
@@ -99,6 +100,8 @@ export class Session extends EventEmitter<SessionEvents> {
   private shownCapture = 0;
   private inFlight: Promise<void> | undefined;
   private readonly lastJpeg = new Map<Side, Buffer>();
+  private readonly echoes = new Map<Side, number>();
+  private recheck = false;
   private readonly liveSeq = new Map<Side, number>();
   private readonly userNavigation = new Map<Side, boolean>();
 
@@ -188,7 +191,7 @@ export class Session extends EventEmitter<SessionEvents> {
   // Exports must show what the panes show, so a capture older than the latest frames is retaken.
   async currentCapture(): Promise<Capture | undefined> {
     await this.inFlight;
-    if (!this.latest || !this.isCurrent(this.latest.seq)) await this.capture();
+    if (!this.latest || this.recheck || !this.isCurrent(this.latest.seq)) await this.capture();
     return this.latest;
   }
 
@@ -327,11 +330,10 @@ export class Session extends EventEmitter<SessionEvents> {
 
   private onFrame(side: Side, frame: ScreencastFrame): void {
     // Lossy JPEG frames can be identical before and after a small change, so an identical frame
-    // still counts as a change, unless it is the echo of a capture that just finished.
+    // still counts as a change, unless a capture explains it.
     const previous = this.lastJpeg.get(side);
     this.lastJpeg.set(side, frame.jpeg);
-    const echo = previous?.equals(frame.jpeg) && (this.capturing || Date.now() - this.lastCaptureEnd < ECHO_MS);
-    if (echo) return;
+    if (previous?.equals(frame.jpeg) && this.afterCapture(side)) return;
     const seq = (this.liveSeq.get(side) ?? 0) + 1;
     this.liveSeq.set(side, seq);
     this.markChanged();
@@ -344,6 +346,27 @@ export class Session extends EventEmitter<SessionEvents> {
       seq,
     };
     this.emit('frame', header, frame.jpeg);
+  }
+
+  // A capture has one echo per side. A further identical frame in the echo's time may be a change
+  // the pictures missed, so one more capture checks. It shows nothing new, so the panes are not
+  // marked stale for it, and the capture it sets off takes every identical frame for an echo: a
+  // browser that sends more than one cannot keep the captures going.
+  private afterCapture(side: Side): boolean {
+    if (!this.capturing && Date.now() - this.lastCaptureEnd >= ECHO_MS) return false;
+    const left = this.echoes.get(side) ?? 0;
+    if (left > 0) {
+      this.echoes.set(side, left - 1);
+    } else {
+      this.recheck = true;
+      this.markChanged();
+    }
+    return true;
+  }
+
+  private expectEchoes(count: number): void {
+    this.echoes.set(this.before, count);
+    this.echoes.set(this.after, count);
   }
 
   private markChanged(): void {
@@ -413,6 +436,8 @@ export class Session extends EventEmitter<SessionEvents> {
   private async takeCapture(): Promise<void> {
     this.capturing = true;
     this.dirtySince = 0;
+    // What the pages draw before their pictures are taken is in the pictures.
+    this.expectEchoes(Number.POSITIVE_INFINITY);
     if (!(await this.offsetsAgree())) {
       this.capturing = false;
       this.dirtySince ||= Date.now();
@@ -423,6 +448,8 @@ export class Session extends EventEmitter<SessionEvents> {
       await Promise.all([this.before.refreshScrollEffects(), this.after.refreshScrollEffects()]);
     }
     this.lastCaptureStart = Date.now();
+    this.expectEchoes(this.recheck ? Number.POSITIVE_INFINITY : 1);
+    this.recheck = false;
     const seq: [number, number] = [this.liveSeq.get(this.before) ?? 0, this.liveSeq.get(this.after) ?? 0];
     const paths = {
       beforePath: this.before.state.path,
