@@ -126,6 +126,7 @@ test('scrolling either side keeps two identical pages pixel-identical', { timeou
     await loaded(compared);
     const offsets = async () =>
       JSON.stringify(await Promise.all([compared.before.scrollPosition(), compared.after.scrollPosition()]));
+    let expected = 0;
     for (const [side, deltaY] of [
       ['before', 300],
       ['after', -120],
@@ -147,10 +148,13 @@ test('scrolling either side keeps two identical pages pixel-identical', { timeou
         compared.handle({ type: 'wheel', side, x: 300, y: 200, deltaX: 0, deltaY: deltaY / 3, modifiers: 0 });
         await pause(16);
       }
+      // Both sides also agree halfway through a scroll, so the next one waits for this one's end.
+      expected += deltaY;
+      const target = expected;
       await until(async () => {
         const [before, after] = JSON.parse(await offsets());
-        return before[1] === after[1] && before[1] > 0;
-      }, `equal offsets after scrolling ${side}`);
+        return before[1] === after[1] && Math.abs(before[1] - target) < 1;
+      }, `both sides at ${target} after scrolling ${side}`);
     }
     await pause(500);
     const capture = await compared.currentCapture();
