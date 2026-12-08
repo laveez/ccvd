@@ -35,6 +35,11 @@ const MOUSE_EVENT = { move: 'mouseMoved', down: 'mousePressed', up: 'mouseReleas
 const MAX_SLICE_DEVICE_PX = 8192;
 const MAX_SCROLL = 10_000_000;
 const PREPARE_STEP_MS = 10_000;
+// Chromium now and then never starts a screencast asked for while a page is still loading: no frame
+// comes, not even the first, until the screencast is stopped and started again. Each start waits
+// twice as long for its first frame as the one before, so a page that is only slow gets its time.
+const FIRST_FRAME_MS = 1000;
+const MAX_SCREENCAST_STARTS = 6;
 
 export class Side extends EventEmitter<SideEvents> {
   readonly name: SideName;
@@ -47,6 +52,8 @@ export class Side extends EventEmitter<SideEvents> {
   private readonly cdp: CDPSession;
   private keyQueue: Promise<void> = Promise.resolve();
   private screencasting = false;
+  private firstFrame: NodeJS.Timeout | undefined;
+  private screencastStarts = 0;
   private ownNavigation = false;
 
   private constructor(name: SideName, base: URL, page: Page, context: BrowserContext, cdp: CDPSession, size: ViewSize) {
@@ -92,20 +99,14 @@ export class Side extends EventEmitter<SideEvents> {
   async startScreencast(): Promise<void> {
     if (this.screencasting) return;
     this.screencasting = true;
-    // By default Chromium drops frames made while three are unacknowledged, so the last position of
-    // a scroll could stay unsent. One frame in flight with the newest one kept also stops it from
-    // encoding frames that would only queue up behind each other.
-    await this.cdp.send('Page.startScreencast', {
-      format: 'jpeg',
-      quality: 90,
-      maxFramesInFlight: 1,
-      sendLastFrame: true,
-    });
+    this.screencastStarts = 0;
+    await this.requestScreencast();
   }
 
   async stopScreencast(): Promise<void> {
     if (!this.screencasting) return;
     this.screencasting = false;
+    clearTimeout(this.firstFrame);
     await this.cdp.send('Page.stopScreencast').catch(() => {});
   }
 
@@ -232,7 +233,32 @@ export class Side extends EventEmitter<SideEvents> {
   }
 
   async close(): Promise<void> {
+    this.screencasting = false;
+    clearTimeout(this.firstFrame);
     await this.context.close().catch(() => {});
+  }
+
+  private async requestScreencast(): Promise<void> {
+    clearTimeout(this.firstFrame);
+    if (++this.screencastStarts < MAX_SCREENCAST_STARTS) {
+      const wait = FIRST_FRAME_MS * 2 ** (this.screencastStarts - 1);
+      this.firstFrame = setTimeout(() => void this.restartScreencast(), wait).unref();
+    }
+    // By default Chromium drops frames made while three are unacknowledged, so the last position of
+    // a scroll could stay unsent. One frame in flight with the newest one kept also stops it from
+    // encoding frames that would only queue up behind each other.
+    await this.cdp.send('Page.startScreencast', {
+      format: 'jpeg',
+      quality: 90,
+      maxFramesInFlight: 1,
+      sendLastFrame: true,
+    });
+  }
+
+  private async restartScreencast(): Promise<void> {
+    if (!this.screencasting) return;
+    await this.cdp.send('Page.stopScreencast').catch(() => {});
+    if (this.screencasting) await this.requestScreencast().catch(() => {});
   }
 
   private listen(): void {
@@ -274,6 +300,7 @@ export class Side extends EventEmitter<SideEvents> {
       this.update({ loading: false });
     });
     cdp.on('Page.screencastFrame', ({ data, sessionId }) => {
+      clearTimeout(this.firstFrame);
       void cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
       this.emit('frame', { jpeg: Buffer.from(data, 'base64') });
     });
